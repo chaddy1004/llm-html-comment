@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HTML report annotator</title>
+<link rel="stylesheet" href="annotator.css">
+<script src="annotator.js"></script>
+</head>
+<body>
+<header class="toolbar">
+  <strong class="brand">Report annotator</strong>
+  <label class="btn primary">Open HTML…<input id="file" type="file" accept=".html,.htm,text/html" hidden></label>
+  <span id="filename" class="filename"></span>
+  <button id="pick" type="button" aria-pressed="false" disabled title="Then click an image, chart or figure in the report (Esc to cancel)">Pick image</button>
+  <span class="spacer"></span>
+  <button id="download-html" type="button" disabled title="The report exactly as you opened it, without highlights">Download original HTML</button>
+  <button id="export-md" type="button" disabled>Export .md</button>
+  <button id="export-json" type="button" disabled>Export .json</button>
+</header>
+
+<main class="layout">
+  <div class="stage">
+    <div id="empty" class="empty">
+      <p><b>Open an HTML report to start.</b></p>
+      <p>Select text and click <b>Add comment</b>, or press <b>Pick image</b> and click an image or chart. Reply to a comment to build a thread, then export the feedback as Markdown for the LLM.</p>
+    </div>
+    <iframe id="report" title="Report being annotated" hidden></iframe>
+    <button id="add-comment" type="button" class="popup primary" hidden>Add comment</button>
+  </div>
+
+  <aside class="sidebar">
+    <section id="composer" class="composer" hidden>
+      <h2>New comment</h2>
+      <p id="composer-section" class="muted"></p>
+      <blockquote id="composer-quote"></blockquote>
+      <textarea id="composer-text" rows="5" placeholder="Your feedback… (⌘/Ctrl+Enter to save)"></textarea>
+      <div class="card-actions">
+        <button id="composer-save" type="button" class="primary">Save</button>
+        <button id="composer-cancel" type="button">Cancel</button>
+      </div>
+    </section>
+
+    <h2 class="list-title">Comments <span id="count" class="badge">0</span></h2>
+    <p id="list-empty" class="muted">No comments yet.</p>
+    <ol id="list" class="list"></ol>
+  </aside>
+</main>
+</body>
+</html>
