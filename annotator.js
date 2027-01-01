@@ -1,22 +1,27 @@
 /*
-annotator.js: annotate an uploaded HTML report and export the feedback for an LLM.
+annotator.js: annotate an HTML report, swap comments and replies with an LLM by copy/paste.
 
-Reads:  one .html file chosen by the user (read locally in the browser, never uploaded).
+Reads:  one .html file chosen by the user (read locally in the browser, never uploaded);
+        replies pasted from an LLM chat (a ```json block: {"replies": [{"thread": 3, "text": "..."}]}).
 Shows:  the report inside an iframe (#report), comment threads in the sidebar (#list).
-Writes (browser downloads):
-  <report>.feedback.md    Markdown, one section per thread, meant to be pasted to the LLM.
-  <report>.feedback.json  the same threads as JSON: {source, exported, how_to_match, threads}.
-  <report>.html           the original file exactly as opened (no highlights added).
+Saves:  localStorage "llmc:review:<hash of the file's text>" = {fileName, fileHash, savedAt, nextId,
+        nextCommentId, annotations}, after every change. Reopening the same file restores it;
+        opening a new version offers to carry an older review over.
+Writes: clipboard: Markdown feedback plus reply instructions ("Copy for LLM").
+        downloads: <report>.feedback.md, <report>.feedback.json ({source, exported, how_to_match, threads}),
+        <report>.html (the original file exactly as opened).
 
 An annotation (one thread on one highlight) is a plain object:
-  id        integer, unique within the session
-  kind      "text" (a highlighted text range) or "element" (an image, svg, canvas, ...)
-  quote     the exact highlighted text (whitespace collapsed), or a description of the element
-  before    up to CONTEXT_CHARS of report text right before the quote ("" for elements)
-  after     up to CONTEXT_CHARS of report text right after the quote ("" for elements)
-  selector  CSS selector of the enclosing element in the rendered report DOM
-  section   heading trail to the location, e.g. "Results > Ablations"
-  comments  [{id, text, created}] in the order written; the first starts the thread, the rest are replies
+  id         integer, stable: the "thread" number shown to the user and the LLM
+  kind       "text" (a highlighted text range) or "element" (an image, svg, canvas, ...)
+  quote      the exact highlighted text (whitespace collapsed), or a description of the element
+  before     up to CONTEXT_CHARS of report text right before the quote ("" for elements)
+  after      up to CONTEXT_CHARS of report text right after the quote ("" for elements)
+  selector   CSS selector of the enclosing element in the rendered report DOM
+  elementId  the picked element's own id, or "" (elements only; used to find it again)
+  section    heading trail to the location, e.g. "Results > Ablations"
+  comments   [{id, author: "user" | "llm", text, created}] in the order written
+  placed     false when the quote could not be found in the open file (runtime, recomputed on load)
 */
 
 const CONTEXT_CHARS = 60;
@@ -31,9 +36,18 @@ const BLOCKS = "p, li, td, th, dt, dd, div, section, article, header, footer, na
   "h1, h2, h3, h4, h5, h6, blockquote, pre, figure, figcaption, caption, summary, details, " +
   "table, tr, ul, ol, dl, form, label, button, svg text, svg title, svg desc";
 const XHTML_NS = "http://www.w3.org/1999/xhtml";
+const STORAGE_PREFIX = "llmc:review:";
+const AUTHOR_NAMES = {user: "You", llm: "LLM"};
+
+// Injected at the top of the displayed copy only: documents shown through srcdoc cannot call
+// history.replaceState / pushState (SecurityError), which breaks tabs in some reports.
+const HISTORY_GUARD =
+  "<script data-llmc>(function(){var h=window.history;['pushState','replaceState'].forEach(function(k){" +
+  "var f=h[k];h[k]=function(){try{return f.apply(h,arguments);}catch(e){}};});})();</script>";
 
 const HOW_TO_MATCH =
-  "Each thread refers to one spot in the HTML report and holds the reviewer's comments on it in the order written; " +
+  "Each thread refers to one spot in the HTML report and holds the comments on it in the order written " +
+  "(by 'You', the reviewer, and 'LLM', earlier replies from an assistant); " +
   "later comments add to or refine earlier ones, so address the thread as a whole. " +
   "'quote' is the exact text the reviewer highlighted (whitespace collapsed to single spaces); " +
   "search for it in the page's visible text. If it occurs more than once, use 'before' and 'after' " +
@@ -41,6 +55,29 @@ const HOW_TO_MATCH =
   "For images and charts (kind = element) the quote describes the element instead: tag, alt, title, caption, labels. " +
   "'selector' is a CSS selector for the enclosing element in the rendered page (after the page's own scripts ran), " +
   "and 'section' is the trail of headings leading to it.";
+
+const REPLY_INSTRUCTIONS = [
+  "## How to reply",
+  "",
+  "Reply to every thread whose status is **needs reply**. Keep each reply short: say what you would change and how, " +
+    "or why not, or ask a question if the comment is unclear. You do not need the annotation tool's code.",
+  "",
+  "Put all replies in **one** fenced code block tagged `json`, in exactly this shape, so the reviewer can paste your " +
+    "whole answer back into their tool (it finds the block by itself):",
+  "",
+  "```json",
+  "{\"replies\": [",
+  "  {\"thread\": 3, \"text\": \"Your reply to thread 3.\"},",
+  "  {\"thread\": 5, \"text\": \"Your reply to thread 5.\"}",
+  "]}",
+  "```",
+  "",
+  "Use the thread numbers shown above. Reply text is plain text; use \\n for line breaks inside the JSON string. " +
+    "Anything outside the block (a short summary, for example) is fine. " +
+    "Only if the reviewer asks for a revised report: give back the complete HTML file, changing only what the " +
+    "comments ask for, and keep the JSON replies block as well.",
+  "",
+].join("\n");
 
 const ANNOTATOR_CSS =
   "mark." + MARK_CLASS + "{background:#ffe066;color:#111;border-radius:2px;cursor:pointer}" +
@@ -51,7 +88,9 @@ const ANNOTATOR_CSS =
 
 const state = {
   fileName: "",
+  fileHash: "",           // hashText of the file: its saved review lives under STORAGE_PREFIX + fileHash
   originalHtml: "",       // the file's text exactly as opened
+  sessionStarted: false,  // true once the saved review (if any) was applied to the loaded report
   annotations: [],
   nextId: 1,              // next annotation (thread) id
   nextCommentId: 1,       // next comment id, unique across threads
@@ -75,12 +114,24 @@ function collapseSpace(text) {
   return text.replace(/\s+/g, " ");
 }
 
+function showNotice(text) {
+  // One status line at the top of the sidebar ("Restored 5 threads", "Added 3 replies", ...).
+  byId("notice").textContent = text;
+  byId("notice").hidden = false;
+}
+
 // ---------- loading ----------
 
 function init() {
-  // Bind toolbar, composer and list events. Called once on page load.
+  // Bind toolbar, composer, dialog and list events. Called once on page load.
   byId("file").addEventListener("change", onFileChosen);
   byId("pick").addEventListener("click", onTogglePick);
+  byId("copy-llm").addEventListener("click", onCopyForLlm);
+  byId("paste-reply").addEventListener("click", onOpenPaste);
+  byId("paste-apply").addEventListener("click", onApplyPaste);
+  byId("paste-cancel").addEventListener("click", onClosePaste);
+  byId("carry-list").addEventListener("click", onCarryClick);
+  byId("carry-fresh").addEventListener("click", onStartFresh);
   byId("export-md").addEventListener("click", onExportMarkdown);
   byId("export-json").addEventListener("click", onExportJson);
   byId("download-html").addEventListener("click", onDownloadOriginal);
@@ -93,23 +144,15 @@ function init() {
   byId("list").addEventListener("keydown", onListKeyDown);
   byId("report").addEventListener("load", onReportLoaded);
   document.addEventListener("keydown", onKeyDown);
-  window.addEventListener("beforeunload", onBeforeUnload);
   renderList();
 }
 
 async function onFileChosen(event) {
-  // Read the chosen file as text and hand it to loadReport.
+  // Read the chosen file as text and hand it to loadReport. The current review is already saved.
   const input = event.target;
   const file = input.files[0];
   if (!file) {
     return;
-  }
-  if (state.annotations.length > 0) {
-    const ok = window.confirm("Open a new file? Your " + state.annotations.length + " current comment(s) will be discarded. Export them first if you need them.");
-    if (!ok) {
-      input.value = "";
-      return;
-    }
   }
   const html = await file.text();
   loadReport(file.name, html);
@@ -117,9 +160,12 @@ async function onFileChosen(event) {
 }
 
 function loadReport(fileName, html) {
-  // Reset all annotations and render html in the iframe via srcdoc.
+  // Reset the in-memory review and render html in the iframe via srcdoc.
+  // The saved review for this file (if any) is applied in onReportLoaded, once the DOM exists.
   state.fileName = fileName;
+  state.fileHash = hashText(html);
   state.originalHtml = html;
+  state.sessionStarted = false;
   state.annotations = [];
   state.nextId = 1;
   state.nextCommentId = 1;
@@ -130,15 +176,31 @@ function loadReport(fileName, html) {
   hidePopup();
   closeComposer();
   setPickMode(false);
+  byId("notice").hidden = true;
   byId("filename").textContent = fileName;
   byId("empty").hidden = true;
   byId("report").hidden = false;
-  byId("report").srcdoc = html;
+  byId("report").srcdoc = guardedHtml(html);
   renderList();
 }
 
+function guardedHtml(html) {
+  // Return html with HISTORY_GUARD inserted right after <head> (or <html>, or at the very start).
+  const head = html.match(/<head[^>]*>/i);
+  if (head) {
+    const at = head.index + head[0].length;
+    return html.slice(0, at) + HISTORY_GUARD + html.slice(at);
+  }
+  const root = html.match(/<html[^>]*>/i);
+  if (root) {
+    const at = root.index + root[0].length;
+    return html.slice(0, at) + HISTORY_GUARD + html.slice(at);
+  }
+  return HISTORY_GUARD + html;
+}
+
 function onReportLoaded() {
-  // Iframe finished loading: inject annotator styles and listen for selections and clicks.
+  // Iframe finished loading: inject styles, listen for selections and clicks, then restore or offer a review.
   const doc = reportDoc();
   if (!doc || !doc.body || !state.fileName) {
     return;
@@ -149,6 +211,10 @@ function onReportLoaded() {
   doc.addEventListener("keydown", onKeyDown);
   doc.addEventListener("mousedown", onReportMouseDown);
   byId("report").contentWindow.addEventListener("scroll", positionPopup);
+  if (!state.sessionStarted) {
+    state.sessionStarted = true;
+    startSession();
+  }
 }
 
 function injectAnnotatorStyles(doc) {
@@ -157,6 +223,302 @@ function injectAnnotatorStyles(doc) {
   style.setAttribute("data-llmc", "");
   style.textContent = ANNOTATOR_CSS;
   doc.head.appendChild(style);
+}
+
+// ---------- saved reviews (localStorage) ----------
+
+function hashText(text) {
+  // 53-bit string hash (cyrb53) as hex: identifies a file's exact contents. Not cryptographic.
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i = i + 1) {
+    const code = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 2654435761);
+    h2 = Math.imul(h2 ^ code, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+}
+
+function readSession(key) {
+  // Return the saved review stored under key, or null.
+  const text = localStorage.getItem(key);
+  if (!text) {
+    return null;
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    return null;
+  }
+}
+
+function saveSession() {
+  // Save the open file's review. Called after every change; also saves an empty review
+  // (so "Start fresh" is remembered and the carry-over question is not asked again).
+  if (!state.fileHash) {
+    return;
+  }
+  const session = {
+    fileName: state.fileName,
+    fileHash: state.fileHash,
+    savedAt: new Date().toISOString(),
+    nextId: state.nextId,
+    nextCommentId: state.nextCommentId,
+    annotations: state.annotations,
+  };
+  try {
+    localStorage.setItem(STORAGE_PREFIX + state.fileHash, JSON.stringify(session));
+  } catch (error) {
+    showNotice("Could not save in the browser (" + error.name + "). Use Export .json to keep your comments.");
+  }
+}
+
+function startSession() {
+  // Restore this file's saved review; otherwise offer to carry over another saved review.
+  const saved = readSession(STORAGE_PREFIX + state.fileHash);
+  if (saved) {
+    const counts = applySession(saved);
+    if (counts.total > 0) {
+      showNotice("Restored " + counts.total + " thread(s) saved " + formatDateTime(saved.savedAt) + "." + missingNote(counts));
+    }
+    return;
+  }
+  const others = listOtherSessions();
+  if (others.length > 0) {
+    openCarryDialog(others);
+  }
+}
+
+function applySession(session) {
+  // Load a saved review's threads into state and put their highlights on the open report.
+  // Returns {total, placed, missing}.
+  state.annotations = session.annotations;
+  let maxThread = 0;
+  let maxComment = 0;
+  for (const annotation of state.annotations) {
+    maxThread = Math.max(maxThread, annotation.id);
+    if (!annotation.elementId) {
+      annotation.elementId = "";
+    }
+    for (const comment of annotation.comments) {
+      maxComment = Math.max(maxComment, comment.id);
+      if (!comment.author) {
+        comment.author = "user";
+      }
+    }
+  }
+  state.nextId = Math.max(session.nextId || 1, maxThread + 1);
+  state.nextCommentId = Math.max(session.nextCommentId || 1, maxComment + 1);
+  const counts = placeAll();
+  renderList();
+  return counts;
+}
+
+function listOtherSessions() {
+  // Saved reviews with at least one thread, other than the open file's. Same file name first, then newest.
+  const found = [];
+  for (let i = 0; i < localStorage.length; i = i + 1) {
+    const key = localStorage.key(i);
+    if (key.startsWith(STORAGE_PREFIX) && key !== STORAGE_PREFIX + state.fileHash) {
+      const session = readSession(key);
+      if (session && session.annotations && session.annotations.length > 0) {
+        found.push({key: key, session: session});
+      }
+    }
+  }
+  found.sort(compareSessions);
+  return found;
+}
+
+function compareSessions(a, b) {
+  // Sort order for listOtherSessions.
+  const aSame = a.session.fileName === state.fileName;
+  const bSame = b.session.fileName === state.fileName;
+  if (aSame !== bSame) {
+    if (aSame) {
+      return -1;
+    }
+    return 1;
+  }
+  if (a.session.savedAt < b.session.savedAt) {
+    return 1;
+  }
+  if (a.session.savedAt > b.session.savedAt) {
+    return -1;
+  }
+  return 0;
+}
+
+function missingNote(counts) {
+  if (counts.missing === 0) {
+    return "";
+  }
+  return " " + counts.missing + " could not be found in this file and " + plural(counts.missing, "is", "are") + " marked.";
+}
+
+// ---------- carrying a review onto a new version ----------
+
+function openCarryDialog(others) {
+  // Ask which saved review to continue on this file, or to start fresh.
+  const list = byId("carry-list");
+  list.textContent = "";
+  for (const entry of others) {
+    const session = entry.session;
+    const item = document.createElement("li");
+    const label = document.createElement("div");
+    label.className = "carry-label";
+    label.textContent = session.fileName + " · " + session.annotations.length + " thread(s) · saved " + formatDateTime(session.savedAt);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "primary";
+    button.textContent = "Continue this review";
+    button.dataset.key = entry.key;
+    item.appendChild(label);
+    item.appendChild(button);
+    list.appendChild(item);
+  }
+  byId("carry-dialog").showModal();
+}
+
+function onCarryClick(event) {
+  const button = event.target.closest("button[data-key]");
+  if (!button) {
+    return;
+  }
+  carryFrom(button.dataset.key);
+}
+
+function carryFrom(key) {
+  // Copy a saved review's threads onto the open file and save them under the open file. The old review stays.
+  const session = readSession(key);
+  byId("carry-dialog").close();
+  if (!session) {
+    return;
+  }
+  const counts = applySession(session);
+  saveSession();
+  showNotice("Moved " + counts.total + " thread(s) from " + session.fileName + ": " + counts.placed + " placed." + missingNote(counts));
+}
+
+function onStartFresh() {
+  byId("carry-dialog").close();
+  saveSession();
+}
+
+// ---------- putting saved threads back on the report ----------
+
+function placeAll() {
+  // Highlight every thread in the open report; set annotation.placed. Returns {total, placed, missing}.
+  const doc = reportDoc();
+  let placed = 0;
+  for (const annotation of state.annotations) {
+    annotation.placed = placeThread(doc, annotation);
+    if (annotation.placed) {
+      placed = placed + 1;
+    }
+  }
+  const total = state.annotations.length;
+  return {total: total, placed: placed, missing: total - placed};
+}
+
+function placeThread(doc, annotation) {
+  // Find the thread's text (or element) in doc, refresh its context and selector, and highlight it.
+  // Returns false if it cannot be found; the thread is kept either way.
+  if (annotation.kind === "element") {
+    const el = findElement(doc, annotation);
+    if (!el) {
+      return false;
+    }
+    annotation.selector = cssPath(el);
+    annotation.section = sectionTrail(el);
+    markElement(el, annotation.id);
+    return true;
+  }
+  const range = findQuote(doc, annotation);
+  if (!range) {
+    return false;
+  }
+  const info = describeRange(range);
+  annotation.before = info.before;
+  annotation.after = info.after;
+  annotation.selector = info.selector;
+  annotation.section = info.section;
+  wrapRange(range, annotation.id);
+  return true;
+}
+
+function findElement(doc, annotation) {
+  // The picked element again: by its own id first, then by selector if that lands on an image-like element.
+  if (annotation.elementId) {
+    const byElementId = doc.getElementById(annotation.elementId);
+    if (byElementId) {
+      return byElementId;
+    }
+  }
+  let el = null;
+  try {
+    el = doc.querySelector(annotation.selector);
+  } catch (error) {
+    return null;
+  }
+  if (el && el.matches(PICKABLE)) {
+    return el;
+  }
+  return null;
+}
+
+function findQuote(doc, annotation) {
+  // Return a Range for annotation.quote in doc, or null if the text is gone.
+  // Whitespace is ignored on both sides; among repeats, the one whose surrounding text best
+  // matches annotation.before / annotation.after wins. Adapted from PLAN.md Appendix A.
+  const places = [];
+  const chars = [];
+  for (const piece of textPieces(doc.body)) {
+    const data = piece.node.data;
+    for (let i = 0; i < data.length; i = i + 1) {
+      if (!/\s/.test(data[i])) {
+        places.push([piece.node, i]);
+        chars.push(data[i]);
+      }
+    }
+  }
+  const text = chars.join("");
+  const quote = annotation.quote.replace(/\s+/g, "");
+  const before = annotation.before.replace(/\s+/g, "");
+  const after = annotation.after.replace(/\s+/g, "");
+  if (quote === "") {
+    return null;
+  }
+  let best = -1;
+  let bestScore = -1;
+  let at = text.indexOf(quote);
+  while (at >= 0) {
+    let score = 0;
+    while (score < before.length && text[at - 1 - score] === before[before.length - 1 - score]) {
+      score = score + 1;
+    }
+    const end = at + quote.length;
+    let afterScore = 0;
+    while (afterScore < after.length && text[end + afterScore] === after[afterScore]) {
+      afterScore = afterScore + 1;
+    }
+    score = score + afterScore;
+    if (score > bestScore) {
+      best = at;
+      bestScore = score;
+    }
+    at = text.indexOf(quote, at + 1);
+  }
+  if (best < 0) {
+    return null;
+  }
+  const range = doc.createRange();
+  const last = places[best + quote.length - 1];
+  range.setStart(places[best][0], places[best][1]);
+  range.setEnd(last[0], last[1] + 1);
+  return range;
 }
 
 // ---------- capturing a highlight ----------
@@ -276,6 +638,7 @@ function describeRange(range) {
     before: around.before,
     after: around.after,
     selector: cssPath(el),
+    elementId: "",
     section: sectionTrail(el),
   };
 }
@@ -325,6 +688,7 @@ function describeElement(el) {
     before: "",
     after: "",
     selector: cssPath(el),
+    elementId: el.id,
     section: sectionTrail(el),
   };
 }
@@ -564,9 +928,9 @@ function closeComposer() {
   }
 }
 
-function makeComment(text) {
-  // Return a new comment {id, text, created} with a fresh id.
-  const comment = {id: state.nextCommentId, text: text, created: new Date().toISOString()};
+function makeComment(text, author) {
+  // Return a new comment {id, author, text, created} with a fresh id. author is "user" or "llm".
+  const comment = {id: state.nextCommentId, author: author, text: text, created: new Date().toISOString()};
   state.nextCommentId = state.nextCommentId + 1;
   return comment;
 }
@@ -611,8 +975,10 @@ function saveDraft() {
     before: info.before,
     after: info.after,
     selector: info.selector,
+    elementId: info.elementId,
     section: info.section,
-    comments: [makeComment(text)],
+    comments: [makeComment(text, "user")],
+    placed: true,
   };
   state.nextId = state.nextId + 1;
   if (draft.range) {
@@ -623,6 +989,7 @@ function saveDraft() {
   state.annotations.push(annotation);
   state.activeId = annotation.id;
   closeComposer();
+  saveSession();
   renderList();
 }
 
@@ -643,25 +1010,24 @@ function makeButton(label, action, id) {
   return button;
 }
 
-function formatTime(iso) {
+function formatDateTime(iso) {
   const date = new Date(iso);
-  return date.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+  return date.toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
 }
 
-function renderComment(comment, index) {
-  // One comment inside a thread card: label, text (or an edit box), Edit and Delete.
+function renderComment(comment) {
+  // One comment inside a thread card: author and date, text (or an edit box), Edit and Delete.
   const id = comment.id;
   const item = document.createElement("li");
   item.className = "comment-item";
+  if (comment.author === "llm") {
+    item.classList.add("by-llm");
+  }
   item.dataset.commentId = String(id);
 
   const meta = document.createElement("div");
   meta.className = "comment-meta";
-  let label = "Comment";
-  if (index > 0) {
-    label = "Reply " + index;
-  }
-  meta.textContent = label + " · " + formatTime(comment.created);
+  meta.textContent = AUTHOR_NAMES[comment.author] + " · " + formatDateTime(comment.created);
   item.appendChild(meta);
 
   const actions = document.createElement("div");
@@ -686,8 +1052,8 @@ function renderComment(comment, index) {
   return item;
 }
 
-function renderCard(annotation, number) {
-  // One thread card: number, kind, section, quote, its comments, then a Reply button or box.
+function renderCard(annotation) {
+  // One thread card: thread number, kind, section, quote, its comments, then a Reply button or box.
   const id = annotation.id;
   const card = document.createElement("li");
   card.className = "card";
@@ -704,11 +1070,18 @@ function renderCard(annotation, number) {
   if (annotation.kind === "element") {
     kindLabel = "image";
   }
-  head.textContent = "#" + number + " · " + kindLabel;
+  head.textContent = "#" + id + " · " + kindLabel;
   if (annotation.section) {
     head.textContent = head.textContent + " · " + annotation.section;
   }
   card.appendChild(head);
+
+  if (annotation.placed === false) {
+    const missing = document.createElement("p");
+    missing.className = "missing";
+    missing.textContent = "Not found in this version of the report.";
+    card.appendChild(missing);
+  }
 
   const quote = document.createElement("blockquote");
   quote.textContent = shorten(annotation.quote, 220);
@@ -718,8 +1091,8 @@ function renderCard(annotation, number) {
 
   const thread = document.createElement("ol");
   thread.className = "thread";
-  for (let i = 0; i < annotation.comments.length; i = i + 1) {
-    thread.appendChild(renderComment(annotation.comments[i], i));
+  for (const comment of annotation.comments) {
+    thread.appendChild(renderComment(comment));
   }
   card.appendChild(thread);
 
@@ -745,13 +1118,15 @@ function renderList() {
   const list = byId("list");
   const count = state.annotations.length;
   list.textContent = "";
-  for (let i = 0; i < count; i = i + 1) {
-    list.appendChild(renderCard(state.annotations[i], i + 1));
+  for (const annotation of state.annotations) {
+    list.appendChild(renderCard(annotation));
   }
   byId("count").textContent = String(count);
   byId("list-empty").hidden = count > 0;
   byId("export-md").disabled = count === 0;
   byId("export-json").disabled = count === 0;
+  byId("copy-llm").disabled = count === 0;
+  byId("paste-reply").disabled = count === 0;
   byId("pick").disabled = !state.fileName;
   byId("download-html").disabled = !state.fileName;
   const box = list.querySelector(".edit-box, .reply-box");
@@ -841,6 +1216,7 @@ function saveEdit(commentId, text) {
     }
   }
   state.editingCommentId = null;
+  saveSession();
   renderList();
 }
 
@@ -859,8 +1235,9 @@ function saveReply(threadId, text) {
   if (trimmed === "" || !thread) {
     return;
   }
-  thread.comments.push(makeComment(trimmed));
+  thread.comments.push(makeComment(trimmed, "user"));
   state.replyingId = null;
+  saveSession();
   renderList();
 }
 
@@ -902,6 +1279,7 @@ function deleteComment(commentId) {
     }
     thread.comments = keptComments;
   }
+  saveSession();
   renderList();
 }
 
@@ -979,28 +1357,186 @@ function onKeyDown(event) {
   }
 }
 
-function onBeforeUnload(event) {
-  // Warn before leaving the page with comments that would be lost.
-  if (state.annotations.length > 0) {
-    event.preventDefault();
-    event.returnValue = "";
+// ---------- copy for LLM / paste reply ----------
+
+async function onCopyForLlm() {
+  // Copy the feedback plus reply instructions to the clipboard, ready to paste into any LLM chat.
+  const text = toMarkdown(buildExport()) + "\n" + REPLY_INSTRUCTIONS;
+  const ok = await copyText(text);
+  if (ok) {
+    showNotice("Copied " + state.annotations.length + " thread(s). Paste them into your LLM chat, then use Paste reply with its answer.");
+  } else {
+    showNotice("Could not copy to the clipboard. Use Export .md instead.");
   }
+}
+
+async function copyText(text) {
+  // Write text to the clipboard; falls back to a hidden textarea where the Clipboard API is unavailable.
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (error) {
+      // fall through to the fallback below
+    }
+  }
+  const box = document.createElement("textarea");
+  box.value = text;
+  box.style.position = "fixed";
+  box.style.opacity = "0";
+  document.body.appendChild(box);
+  box.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch (error) {
+    ok = false;
+  }
+  box.remove();
+  return ok;
+}
+
+function onOpenPaste() {
+  byId("paste-text").value = "";
+  byId("paste-error").hidden = true;
+  byId("paste-dialog").showModal();
+  byId("paste-text").focus();
+}
+
+function onClosePaste() {
+  byId("paste-dialog").close();
+}
+
+function onApplyPaste() {
+  // Read the replies out of the pasted answer and add them to their threads.
+  const parsed = parseReplies(byId("paste-text").value);
+  if (parsed.error) {
+    byId("paste-error").textContent = parsed.error;
+    byId("paste-error").hidden = false;
+    return;
+  }
+  const result = applyReplies(parsed.replies);
+  byId("paste-dialog").close();
+  saveSession();
+  renderList();
+  let message = "Added " + result.added + " repl" + plural(result.added, "y", "ies") + ".";
+  if (result.unknown.length > 0) {
+    message = message + " Skipped unknown thread(s): " + result.unknown.join(", ") + ".";
+  }
+  if (result.duplicates > 0) {
+    message = message + " Ignored " + result.duplicates + " already added.";
+  }
+  showNotice(message);
+}
+
+function plural(count, one, many) {
+  if (count === 1) {
+    return one;
+  }
+  return many;
+}
+
+function parseReplies(text) {
+  // Find the replies in an LLM answer. Tries each ```json block, then the whole text, then the
+  // outermost {...}. Returns {replies: [...]} or {error: "..."}.
+  const candidates = [];
+  const fence = /```[a-zA-Z]*\s*\n([\s\S]*?)```/g;
+  let match = fence.exec(text);
+  while (match) {
+    candidates.push(match[1]);
+    match = fence.exec(text);
+  }
+  candidates.push(text);
+  const first = text.indexOf("{");
+  const last = text.lastIndexOf("}");
+  if (first >= 0 && last > first) {
+    candidates.push(text.slice(first, last + 1));
+  }
+  for (const candidate of candidates) {
+    const replies = repliesFrom(candidate);
+    if (replies) {
+      return {replies: replies};
+    }
+  }
+  return {error: "Could not find a JSON block with \"replies\" in the pasted text. Paste the LLM's whole answer."};
+}
+
+function repliesFrom(candidate) {
+  // The replies array in one candidate JSON text, or null.
+  let data = null;
+  try {
+    data = JSON.parse(candidate);
+  } catch (error) {
+    return null;
+  }
+  if (Array.isArray(data)) {
+    return data;
+  }
+  if (data && Array.isArray(data.replies)) {
+    return data.replies;
+  }
+  return null;
+}
+
+function applyReplies(replies) {
+  // Append each {thread, text} as an LLM comment. Returns {added, duplicates, unknown: [thread labels]}.
+  let added = 0;
+  let duplicates = 0;
+  const unknown = [];
+  for (const reply of replies) {
+    const label = String(reply.thread);
+    const thread = findThread(Number(label.replace("#", "").trim()));
+    let text = "";
+    if (typeof reply.text === "string") {
+      text = reply.text.trim();
+    }
+    if (!thread || text === "") {
+      unknown.push(label);
+      continue;
+    }
+    if (hasComment(thread, "llm", text)) {
+      duplicates = duplicates + 1;
+      continue;
+    }
+    thread.comments.push(makeComment(text, "llm"));
+    added = added + 1;
+  }
+  return {added: added, duplicates: duplicates, unknown: unknown};
+}
+
+function hasComment(thread, author, text) {
+  for (const comment of thread.comments) {
+    if (comment.author === author && comment.text === text) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------- export ----------
 
+function threadStatus(annotation) {
+  // "needs reply" when the reviewer spoke last, else "answered".
+  const comments = annotation.comments;
+  if (comments.length > 0 && comments[comments.length - 1].author === "llm") {
+    return "answered";
+  }
+  return "needs reply";
+}
+
 function buildExport() {
   // Return {source, exported, how_to_match, threads} with only the plain fields.
+  // thread = the stable thread number the LLM uses in its replies.
   const threads = [];
-  for (let i = 0; i < state.annotations.length; i = i + 1) {
-    const a = state.annotations[i];
+  for (const a of state.annotations) {
     const comments = [];
-    for (let j = 0; j < a.comments.length; j = j + 1) {
-      const comment = a.comments[j];
-      comments.push({number: j + 1, text: comment.text, created: comment.created});
+    for (const comment of a.comments) {
+      comments.push({author: AUTHOR_NAMES[comment.author], text: comment.text, created: comment.created});
     }
     threads.push({
-      number: i + 1,
+      thread: a.id,
+      status: threadStatus(a),
+      found_in_this_version: a.placed !== false,
       kind: a.kind,
       section: a.section,
       selector: a.selector,
@@ -1027,13 +1563,18 @@ function toMarkdown(data) {
   // Render buildExport() output as Markdown with matching instructions for the LLM.
   const threads = data.threads;
   let commentCount = 0;
+  let waiting = 0;
   for (const t of threads) {
     commentCount = commentCount + t.comments.length;
+    if (t.status === "needs reply") {
+      waiting = waiting + 1;
+    }
   }
   const lines = [];
   lines.push("# Feedback on `" + data.source + "`");
   lines.push("");
-  lines.push("Exported " + data.exported + " · " + threads.length + " thread(s), " + commentCount + " comment(s)");
+  lines.push("Exported " + data.exported + " · " + threads.length + " thread(s), " + commentCount +
+    " comment(s), " + waiting + " " + plural(waiting, "needs", "need") + " a reply");
   lines.push("");
   lines.push("**How to match comments to the HTML:** " + data.how_to_match +
     " In 'Context' below, the quoted part is marked as ⟦…⟧.");
@@ -1041,8 +1582,9 @@ function toMarkdown(data) {
     lines.push("");
     lines.push("---");
     lines.push("");
-    lines.push("## Thread " + t.number);
+    lines.push("## Thread " + t.thread);
     lines.push("");
+    lines.push("- **Status:** " + t.status);
     lines.push("- **Kind:** " + t.kind);
     let section = t.section;
     if (!section) {
@@ -1050,6 +1592,9 @@ function toMarkdown(data) {
     }
     lines.push("- **Section:** " + section);
     lines.push("- **Selector:** `" + t.selector + "`");
+    if (!t.found_in_this_version) {
+      lines.push("- **Note:** this text was not found in the current version of the report; it may have been rewritten.");
+    }
     lines.push("");
     lines.push("**Quote:**");
     lines.push("");
@@ -1062,9 +1607,10 @@ function toMarkdown(data) {
     }
     lines.push("");
     lines.push("**Comments (oldest first):**");
-    for (const comment of t.comments) {
+    for (let i = 0; i < t.comments.length; i = i + 1) {
+      const comment = t.comments[i];
       lines.push("");
-      lines.push("**[" + comment.number + "]** " + comment.text);
+      lines.push("**[" + (i + 1) + "] " + comment.author + ":** " + comment.text);
     }
   }
   lines.push("");

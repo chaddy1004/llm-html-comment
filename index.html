@@ -14,6 +14,9 @@
   <span id="filename" class="filename"></span>
   <button id="pick" type="button" aria-pressed="false" disabled title="Then click an image, chart or figure in the report (Esc to cancel)">Pick image</button>
   <span class="spacer"></span>
+  <button id="copy-llm" type="button" class="primary" disabled title="Copy your threads plus reply instructions; paste them into any LLM chat">Copy for LLM</button>
+  <button id="paste-reply" type="button" disabled title="Paste the LLM's answer; its replies go into their threads">Paste reply</button>
+  <span class="divider"></span>
   <button id="download-html" type="button" disabled title="The report exactly as you opened it, without highlights">Download original HTML</button>
   <button id="export-md" type="button" disabled>Export .md</button>
   <button id="export-json" type="button" disabled>Export .json</button>
@@ -23,13 +26,14 @@
   <div class="stage">
     <div id="empty" class="empty">
       <p><b>Open an HTML report to start.</b></p>
-      <p>Select text and click <b>Add comment</b>, or press <b>Pick image</b> and click an image or chart. Reply to a comment to build a thread, then export the feedback as Markdown for the LLM.</p>
+      <p>Select text and click <b>Add comment</b>, or press <b>Pick image</b> and click an image or chart. Then <b>Copy for LLM</b>, paste into any LLM chat, and bring its answer back with <b>Paste reply</b>. Your threads are saved in this browser.</p>
     </div>
     <iframe id="report" title="Report being annotated" hidden></iframe>
     <button id="add-comment" type="button" class="popup primary" hidden>Add comment</button>
   </div>
 
   <aside class="sidebar">
+    <p id="notice" class="notice" role="status" hidden></p>
     <section id="composer" class="composer" hidden>
       <h2>New comment</h2>
       <p id="composer-section" class="muted"></p>
@@ -46,5 +50,25 @@
     <ol id="list" class="list"></ol>
   </aside>
 </main>
+
+<dialog id="paste-dialog" class="dialog">
+  <h2>Paste the LLM's answer</h2>
+  <p class="muted">Paste its whole answer. The tool finds the <code>json</code> block of replies and adds each one to its thread.</p>
+  <textarea id="paste-text" rows="12" placeholder="Paste here…"></textarea>
+  <p id="paste-error" class="error" hidden></p>
+  <div class="card-actions">
+    <button id="paste-apply" type="button" class="primary">Add replies</button>
+    <button id="paste-cancel" type="button">Cancel</button>
+  </div>
+</dialog>
+
+<dialog id="carry-dialog" class="dialog">
+  <h2>Continue an earlier review on this file?</h2>
+  <p class="muted">This file has no saved review. If it is a new version of a report you reviewed, carry the threads over: each one is placed by finding its text again, and any that can't be found are kept and marked. The earlier review stays saved.</p>
+  <ul id="carry-list" class="carry-list"></ul>
+  <div class="card-actions">
+    <button id="carry-fresh" type="button">Start fresh</button>
+  </div>
+</dialog>
 </body>
 </html>
